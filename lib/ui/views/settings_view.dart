@@ -448,7 +448,7 @@ class _SettingsViewState extends State<SettingsView> {
               Navigator.of(ctx).pop();
               try {
                 if (Platform.isWindows) {
-                  Process.start(Platform.resolvedExecutable, []);
+                  Process.start(Platform.resolvedExecutable, ['--restart']);
                   exit(0);
                 }
               } catch (_) {}

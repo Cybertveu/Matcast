@@ -100,6 +100,11 @@ bool FlutterWindow::OnCreate() {
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+  // Show the dark-framed window immediately so the user gets instant visual
+  // feedback while native receiver DLLs finish loading.
+  this->Show();
+  ::UpdateWindow(GetHandle());
+
   // Initialize Cast Engine Bridge
   CastEngineBridge::GetInstance().Initialize(GetHandle(), flutter_controller_->engine());
 
