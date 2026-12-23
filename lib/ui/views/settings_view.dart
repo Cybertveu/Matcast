@@ -345,7 +345,7 @@ class _SettingsViewState extends State<SettingsView> {
                 ListTile(
                   leading: const Icon(Icons.code),
                   title: const Text(
-                    'Gitveu',
+                    'Cybertveu',
                     style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                   ),
                   subtitle: Text(strings.repositorySubtitle),
@@ -361,11 +361,11 @@ class _SettingsViewState extends State<SettingsView> {
                       ),
                     ),
                     onPressed: () {
-                      Process.run('cmd', ['/c', 'start', '', 'https://github.com/Gitveu/Matcast']);
+                      Process.run('cmd', ['/c', 'start', '', 'https://github.com/Cybertveu/Matcast']);
                     },
                     icon: const Icon(Icons.open_in_new, size: 16),
                     label: const Text(
-                      'github.com/Gitveu/Matcast',
+                      'github.com/Cybertveu/Matcast',
                       style: TextStyle(
                         fontFamily: 'monospace',
                         fontWeight: FontWeight.w600,
@@ -374,7 +374,7 @@ class _SettingsViewState extends State<SettingsView> {
                     ),
                   ),
                   onTap: () {
-                    Process.run('cmd', ['/c', 'start', '', 'https://github.com/Gitveu/Matcast']);
+                    Process.run('cmd', ['/c', 'start', '', 'https://github.com/Cybertveu/Matcast']);
                   },
                 ),
               ],

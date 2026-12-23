@@ -34,6 +34,9 @@ class NativeCastBridge {
 
   bool _isCurrentlyStreaming = false;
   bool get isCurrentlyStreaming => _isCurrentlyStreaming;
+  // Set when the sender ends the session; blocks late DecodeUpdate packets
+  // from resurrecting a stream that has already been closed.
+  bool _sessionEnded = true;
   int? _activeTextureId;
   int? _registeredTextureId;
   String _activeDeviceName = 'Cast Device';
@@ -144,7 +147,14 @@ class NativeCastBridge {
       }
 
       switch (type) {
+        case 'OnConnInit':
+          _sessionEnded = false;
+          _width = 0;
+          _height = 0;
+          break;
+
         case 'OnSetup':
+          _sessionEnded = false;
           if (data['name'] != null) {
             _activeClientIp = data['name'].toString().trim();
             _activeDeviceName = _activeClientIp;
@@ -157,6 +167,7 @@ class NativeCastBridge {
 
         case 'OnVideoBegin':
         case 'DecodeStart':
+          _sessionEnded = false;
           _isCurrentlyStreaming = true;
           if (_registeredTextureId != null && _activeTextureId == null) {
             _activeTextureId = _registeredTextureId;
@@ -176,6 +187,7 @@ class NativeCastBridge {
           break;
 
         case 'OnVideoSize':
+          _sessionEnded = false;
           final textureVal = data['texture'];
           if (textureVal != null) {
             _registeredTextureId = (textureVal as num).toInt();
@@ -219,6 +231,8 @@ class NativeCastBridge {
           break;
 
         case 'DecodeUpdate':
+          // Stats packets still in flight after OnConnEnd must not revive the session.
+          if (_sessionEnded) break;
           if (!_isCurrentlyStreaming && _registeredTextureId != null) {
             _isCurrentlyStreaming = true;
             _activeTextureId = _registeredTextureId;
@@ -256,6 +270,7 @@ class NativeCastBridge {
         case 'MirrorStop':
         case 'MirrorFailed':
           _log('Stream Ended ($type)', {});
+          _sessionEnded = true;
           _isCurrentlyStreaming = false;
           _activeTextureId = null;
           _activeClientIp = '';

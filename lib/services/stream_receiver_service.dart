@@ -8,6 +8,7 @@ class StreamReceiverService {
   late final Player player;
   late final VideoController controller;
   bool _isInitialized = false;
+  bool _observingFps = false;
 
   bool get isInitialized => _isInitialized;
 
@@ -90,7 +91,94 @@ class StreamReceiverService {
     }
   }
 
+  Future<void> _setMpvProperty(NativePlayer native, String key, String value) async {
+    try {
+      await native.setProperty(key, value);
+    } catch (e) {
+      debugPrint('[StreamReceiver] mpv setProperty($key=$value) ignored: $e');
+    }
+  }
+
+  Future<void> openDirectTsStream(
+    String url, {
+    required int initialWidth,
+    required int initialHeight,
+    required double initialFps,
+    required String codec,
+    required bool hasAudio,
+  }) async {
+    try {
+      debugPrint('[StreamReceiver] Opening direct TS stream: $url');
+      _currentStats = StreamStats(
+        resolution: '${initialWidth}x$initialHeight',
+        fps: initialFps,
+        codec: codec,
+        latencyMs: 30,
+        timestamp: DateTime.now(),
+      );
+      onStatsUpdated(_currentStats);
+
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        await _setMpvProperty(platform, 'cache', 'no');
+        await _setMpvProperty(platform, 'demuxer-lavf-format', 'mpegts');
+        await _setMpvProperty(platform, 'demuxer-lavf-probesize', '65536');
+        await _setMpvProperty(platform, 'demuxer-lavf-analyzeduration', '0.15');
+        await _setMpvProperty(platform, 'demuxer-readahead-secs', '0');
+        await _setMpvProperty(platform, 'video-latency-hacks', 'yes');
+        await _setMpvProperty(platform, 'untimed', 'yes');
+        await _setMpvProperty(platform, 'audio-buffer', '0.05');
+        await _setMpvProperty(platform, 'hwdec', 'auto-safe');
+        await _setMpvProperty(platform, 'vd-lavc-threads', '4');
+
+        if (!_observingFps) {
+          _observingFps = true;
+          try {
+            await platform.observeProperty('estimated-vf-fps', (val) async {
+              final parsed = double.tryParse(val.trim());
+              if (parsed != null && parsed > 0) {
+                final rounded = double.parse(parsed.toStringAsFixed(0));
+                if (_currentStats.fps != rounded) {
+                  _currentStats = _currentStats.copyWith(
+                    fps: rounded,
+                    timestamp: DateTime.now(),
+                  );
+                  onStatsUpdated(_currentStats);
+                }
+              }
+            });
+          } catch (e) {
+            _observingFps = false;
+            debugPrint('[StreamReceiver] observeProperty(estimated-vf-fps) ignored: $e');
+          }
+        }
+      }
+
+      await player.open(Media(url), play: true);
+    } catch (e) {
+      debugPrint('[StreamReceiver] Error opening direct TS stream: $e');
+    }
+  }
+
+  void updateExternalBitrate(double mbps) {
+    final rounded = double.parse(mbps.toStringAsFixed(1));
+    _currentStats = _currentStats.copyWith(
+      bitrateMbps: rounded,
+      timestamp: DateTime.now(),
+    );
+    onStatsUpdated(_currentStats);
+  }
+
   Future<void> stop() async {
+    if (_observingFps) {
+      _observingFps = false;
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        try {
+          await platform.unobserveProperty('estimated-vf-fps');
+        } catch (_) {}
+      }
+    }
     try {
       await player.stop();
     } catch (_) {}
@@ -112,6 +200,13 @@ class StreamReceiverService {
 
   void dispose() {
     _monitorTimer?.cancel();
+    if (_observingFps) {
+      _observingFps = false;
+      final platform = player.platform;
+      if (platform is NativePlayer) {
+        platform.unobserveProperty('estimated-vf-fps').catchError((_) {});
+      }
+    }
     player.dispose();
   }
 }

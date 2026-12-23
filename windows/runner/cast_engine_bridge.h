@@ -29,6 +29,10 @@ class CastEngineBridge {
   bool IsBusyReject(const std::string& incoming_ip);
   std::string GetActiveClientIp();
 
+  int GetTargetWidth() const { return current_width_; }
+  int GetTargetHeight() const { return current_height_; }
+  int GetTargetFps() const { return current_fps_; }
+
   static void OnPromoteGui();
   void CallGoogleReceiverInitDirectly();
   void CallAirplayReceiverInitDirectly();

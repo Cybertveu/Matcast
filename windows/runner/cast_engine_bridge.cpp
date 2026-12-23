@@ -120,9 +120,9 @@ static SOCKET WSAAPI HookedAccept(SOCKET s, struct sockaddr* addr, int* addrlen)
     }
   }
 
-  // ONLY protect Google Cast session ports (8009 / 8008).
+  // ONLY protect Google Cast session ports (8009 / 8008 / 38109 used by cast_plugin).
   // All internal data, media, and streaming sockets must pass freely!
-  if (listening_port != 8009 && listening_port != 8008) {
+  if (listening_port != 8009 && listening_port != 8008 && listening_port != 38109) {
     return client;
   }
 
@@ -184,6 +184,183 @@ static void EnsureAcceptHookInstalled(HMODULE mod, const char* mod_name) {
     LogBridge(std::string("[CastEngineBridge] Installed accept hook on ") + mod_name + ": " + (ok ? "SUCCESS" : "FAILED"));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Cast streaming signaling tap (OFFER / ANSWER logging)
+//
+// googlecast_receiver.dll is built on Google openscreen. Signaling JSON
+// (OFFER from the phone, ANSWER from us) travels as plain std::string through
+// two virtual methods:
+//   ReceiverSessionMessenger::OnMessage(src, namespace, message)  <- incoming
+//   CastSocketMessagePort::PostMessage(dst, namespace, message)   -> outgoing
+// We locate their vtables (found offline via RTTI) and swap one slot each with
+// a logging wrapper. No machine code is patched. The hook only installs if the
+// DLL build matches exactly; otherwise it is skipped.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr DWORD kGoogleCastTimeDateStamp = 0x6889733e;
+constexpr DWORD kGoogleCastSizeOfImage = 0x00e8e000;
+
+constexpr uintptr_t kRvaReceiverMessengerVtbl = 0x4013b0;  // slot 0: OnMessage
+constexpr uintptr_t kRvaReceiverOnMessage = 0x13fd50;
+constexpr uintptr_t kRvaMessagePortVtbl = 0x3fc358;        // slot 3: PostMessage
+constexpr uintptr_t kRvaPostMessage = 0x12a3c0;
+
+// MSVC x64 release std::string layout.
+struct MsvcString {
+  union {
+    char buf[16];
+    char* ptr;
+  };
+  size_t size;
+  size_t capacity;
+};
+
+using SignalFn = void(__fastcall*)(void* self, const MsvcString* peer,
+                                   const MsvcString* ns, const MsvcString* msg);
+SignalFn g_orig_on_message = nullptr;
+SignalFn g_orig_post_message = nullptr;
+
+// Copies an MSVC std::string out of foreign memory without crashing on garbage.
+bool SafeReadMsvcString(const MsvcString* s, std::string* out, size_t limit) {
+  __try {
+    if (!s || s->size > (1u << 20) || s->capacity < s->size) return false;
+    const char* data = s->capacity >= 16 ? s->ptr : s->buf;
+    if (!data) return false;
+    size_t n = s->size < limit ? s->size : limit;
+    out->assign(data, n);
+    return true;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return false;
+  }
+}
+
+void LogSignal(const char* direction, const MsvcString* ns, const MsvcString* msg) {
+  std::string ns_str;
+  if (!SafeReadMsvcString(ns, &ns_str, 256)) return;
+  if (ns_str.find("urn:x-cast:com.google.cast.webrtc") == std::string::npos &&
+      ns_str.find("urn:x-cast:com.google.cast.remoting") == std::string::npos) {
+    return;
+  }
+  std::string body;
+  if (!SafeReadMsvcString(msg, &body, 64 * 1024)) return;
+  LogBridge(std::string("[CastSignal] ") + direction + " " + ns_str + " " + body);
+}
+
+void __fastcall HookedOnMessage(void* self, const MsvcString* peer,
+                                const MsvcString* ns, const MsvcString* msg) {
+  LogSignal("<<< RECV", ns, msg);
+  g_orig_on_message(self, peer, ns, msg);
+}
+
+bool TryInjectCastAnswerCapabilities(const std::string& body,
+                                     int width,
+                                     int height,
+                                     int fps,
+                                     std::string* out_body) {
+  if (body.find("\"ANSWER\"") == std::string::npos ||
+      body.find("\"ok\"") == std::string::npos) {
+    return false;
+  }
+  if (body.find("\"constraints\"") != std::string::npos ||
+      body.find("\"display\"") != std::string::npos) {
+    return false;
+  }
+  size_t ans_pos = body.find("\"answer\"");
+  if (ans_pos == std::string::npos) return false;
+  size_t colon_pos = body.find(':', ans_pos + 8);
+  if (colon_pos == std::string::npos) return false;
+  size_t brace_pos = body.find('{', colon_pos + 1);
+  if (brace_pos == std::string::npos) return false;
+
+  int safe_w = width > 0 ? width : 1920;
+  int safe_h = height > 0 ? height : 1080;
+  int safe_fps = fps > 0 ? fps : 60;
+  long long max_pps = static_cast<long long>(safe_w) * safe_h * safe_fps;
+
+  std::string inject =
+      "\"constraints\":{"
+      "\"audio\":{\"maxBitRate\":320000,\"maxChannels\":2,\"maxSampleRate\":48000,\"minBitRate\":32000},"
+      "\"video\":{\"maxBitRate\":20000000,\"maxDimensions\":{\"frameRate\":\"" + std::to_string(safe_fps) +
+      "\",\"height\":" + std::to_string(safe_h) + ",\"width\":" + std::to_string(safe_w) +
+      "},\"maxPixelsPerSecond\":" + std::to_string(max_pps) + ",\"minBitRate\":300000}"
+      "},"
+      "\"display\":{\"dimensions\":{\"frameRate\":\"" + std::to_string(safe_fps) +
+      "\",\"height\":" + std::to_string(safe_h) + ",\"width\":" + std::to_string(safe_w) +
+      "},\"scaling\":\"sender\"}";
+
+  size_t next_non_ws = body.find_first_not_of(" \t\r\n", brace_pos + 1);
+  bool empty_obj = (next_non_ws != std::string::npos && body[next_non_ws] == '}');
+
+  *out_body = body.substr(0, brace_pos + 1) + inject + (empty_obj ? "" : ",") +
+              body.substr(brace_pos + 1);
+  return true;
+}
+
+void __fastcall HookedPostMessage(void* self, const MsvcString* peer,
+                                  const MsvcString* ns, const MsvcString* msg) {
+  std::string ns_str;
+  std::string body;
+  if (SafeReadMsvcString(ns, &ns_str, 256) &&
+      ns_str.find("urn:x-cast:com.google.cast.webrtc") != std::string::npos &&
+      SafeReadMsvcString(msg, &body, 64 * 1024)) {
+    auto& bridge = CastEngineBridge::GetInstance();
+    std::string patched_body;
+    if (TryInjectCastAnswerCapabilities(body, bridge.GetTargetWidth(),
+                                        bridge.GetTargetHeight(),
+                                        bridge.GetTargetFps(), &patched_body)) {
+      if (patched_body.capacity() < 16) {
+        patched_body.reserve(32);
+      }
+      MsvcString patched_msg{};
+      patched_msg.ptr = patched_body.data();
+      patched_msg.size = patched_body.size();
+      patched_msg.capacity = patched_body.capacity();
+      LogBridge(std::string("[CastSignal] >>> SEND (patched) ") + ns_str + " " + patched_body);
+      g_orig_post_message(self, peer, ns, &patched_msg);
+      return;
+    }
+  }
+  LogSignal(">>> SEND", ns, msg);
+  g_orig_post_message(self, peer, ns, msg);
+}
+
+bool PatchVtableSlot(uint8_t* base, uintptr_t vtbl_rva, int slot,
+                     uintptr_t expected_rva, void* hook, void** orig) {
+  auto** entry = reinterpret_cast<void**>(base + vtbl_rva) + slot;
+  void* expected = base + expected_rva;
+  if (*entry == hook) return true;  // already patched
+  if (*entry != expected) return false;
+  DWORD old_protect = 0;
+  if (!::VirtualProtect(entry, sizeof(void*), PAGE_READWRITE, &old_protect)) return false;
+  *orig = *entry;
+  *entry = hook;
+  ::VirtualProtect(entry, sizeof(void*), old_protect, &old_protect);
+  return true;
+}
+
+void InstallCastSignalTap(HMODULE mod) {
+  if (!mod) return;
+  auto* base = reinterpret_cast<uint8_t*>(mod);
+  auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
+  auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(base + dos->e_lfanew);
+  if (nt->FileHeader.TimeDateStamp != kGoogleCastTimeDateStamp ||
+      nt->OptionalHeader.SizeOfImage != kGoogleCastSizeOfImage) {
+    LogBridge("[CastSignal] googlecast_receiver.dll build mismatch, signaling tap skipped");
+    return;
+  }
+  bool ok_recv = PatchVtableSlot(base, kRvaReceiverMessengerVtbl, 0, kRvaReceiverOnMessage,
+                                 reinterpret_cast<void*>(&HookedOnMessage),
+                                 reinterpret_cast<void**>(&g_orig_on_message));
+  bool ok_send = PatchVtableSlot(base, kRvaMessagePortVtbl, 3, kRvaPostMessage,
+                                 reinterpret_cast<void*>(&HookedPostMessage),
+                                 reinterpret_cast<void**>(&g_orig_post_message));
+  LogBridge(std::string("[CastSignal] tap installed: recv=") + (ok_recv ? "OK" : "FAIL") +
+            " send=" + (ok_send ? "OK" : "FAIL"));
+}
+
+}  // namespace
 
 CastEngineBridge& CastEngineBridge::GetInstance() {
   static CastEngineBridge instance;
@@ -282,6 +459,7 @@ void CastEngineBridge::CallGoogleReceiverInitDirectly() {
   }
   // Install accept hook on googlecast_receiver.dll before initializing listening socket
   EnsureAcceptHookInstalled(google_module_, "googlecast_receiver.dll");
+  InstallCastSignalTap(google_module_);
 
   if (google_module_ && !google_receiver_init_fn_) {
     google_receiver_init_fn_ = reinterpret_cast<void* (*)(void*)>(

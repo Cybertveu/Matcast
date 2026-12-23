@@ -1,5 +1,6 @@
 enum CastProtocol {
   googleCast('Google Cast'),
+  matcastDirect('Matcast Direct'),
   airplay('AirPlay'),
   miracast('Miracast (WFD)'),
   dlna('DLNA'),

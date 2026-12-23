@@ -6,6 +6,7 @@ import '../models/cast_device.dart';
 import '../models/receiver_state.dart';
 import '../models/stream_stats.dart';
 import '../services/cast_protocol_server.dart';
+import '../services/direct_cast_server.dart';
 import '../services/mdns_service.dart';
 import '../services/network_service.dart';
 import '../services/rtsp_miracast_server.dart';
@@ -36,6 +37,8 @@ class ReceiverProvider with ChangeNotifier {
   late final NativeCastBridge _nativeBridge;
   CastProtocolServer? _castServer;
   RtspMiracastServer? _rtspServer;
+  DirectCastServer? _directCastServer;
+  bool _isDirectSessionActive = false;
 
   String _localIp = '127.0.0.1';
   String _deviceId = 'matcast_01';
@@ -78,6 +81,13 @@ class ReceiverProvider with ChangeNotifier {
   }
 
   void _onPlaybackStateChanged(bool isPlaying) {
+    if (_isDirectSessionActive) {
+      if (isPlaying && _state.status != ReceiverStatus.streaming) {
+        _state = _state.copyWith(status: ReceiverStatus.streaming);
+        notifyListeners();
+      }
+      return;
+    }
     if (isPlaying) {
       _state = _state.copyWith(status: ReceiverStatus.streaming);
       if (settings.autoFullScreenOnConnect) {
@@ -101,6 +111,30 @@ class ReceiverProvider with ChangeNotifier {
     String? protocolType,
   }) {
     if (isStreaming && textureId != null) {
+      if (_isDirectSessionActive) {
+        _isDirectSessionActive = false;
+        _directCastServer?.disconnectActiveClient(notify: false);
+        _streamService.stop();
+      }
+
+      // Dynamic resolution / orientation change on an already active stream
+      // (e.g. iPhone AirPlay rotating between 994x2160 and 3840x1766):
+      // update aspect ratio and HUD without resetting timer, stats, or window focus.
+      if (_state.status == ReceiverStatus.streaming && _state.textureId == textureId) {
+        if (width != null && width > 0 && height != null && height > 0) {
+          _activeStreamWidth = width;
+          _activeStreamHeight = height;
+        }
+        _state = _state.copyWith(
+          stats: _state.stats.copyWith(
+            resolution: '${_activeStreamWidth}x$_activeStreamHeight',
+            codec: codec ?? _state.stats.codec,
+          ),
+        );
+        notifyListeners();
+        return;
+      }
+
       try {
         windowManager.show();
         windowManager.restore();
@@ -116,10 +150,19 @@ class ReceiverProvider with ChangeNotifier {
 
       final defaultLabel = (detectedProtocol == CastProtocol.airplay) ? 'Apple Device' : 'Android Device';
       final effectiveIp = (clientIp != null && clientIp.isNotEmpty) ? clientIp : _localIp;
+      final isIpAddress = InternetAddress.tryParse(effectiveIp) != null;
       final alias = settings.getDeviceAlias(effectiveIp);
       String displayName = alias ?? deviceName ?? defaultLabel;
-      if (alias == null && (displayName.isEmpty || displayName == effectiveIp || displayName.contains('(googlecast)') || displayName.contains('(airplay)'))) {
-        displayName = '$defaultLabel ($effectiveIp)';
+      if (alias == null) {
+        if (!isIpAddress && effectiveIp.isNotEmpty && effectiveIp != _localIp) {
+          // AirPlay passes the actual device name (e.g. "Kuro's iPhone") instead of an IP.
+          displayName = effectiveIp;
+        } else if (displayName.isEmpty ||
+            displayName == effectiveIp ||
+            displayName.contains('(googlecast)') ||
+            displayName.contains('(airplay)')) {
+          displayName = '$defaultLabel ($effectiveIp)';
+        }
       }
 
       final activeDev = CastDevice(
@@ -135,8 +178,12 @@ class ReceiverProvider with ChangeNotifier {
       updatedHistory.insert(0, activeDev);
 
       _fpsFrameCount = 0;
+      _bitrateBytesAccum = 0;
       _lastFpsSampleTime = DateTime.now();
       _measuredFps = settings.targetFps.toDouble();
+      _measuredBitrateMbps = 0.0;
+      _activeStreamWidth = (width != null && width > 0) ? width : settings.targetWidth;
+      _activeStreamHeight = (height != null && height > 0) ? height : settings.targetHeight;
       _startFpsWatchdog();
 
       _state = _state.copyWith(
@@ -145,8 +192,9 @@ class ReceiverProvider with ChangeNotifier {
         activeDevice: activeDev,
         history: updatedHistory,
         stats: _state.stats.copyWith(
-          resolution: '${settings.targetWidth}x${settings.targetHeight}',
+          resolution: '${_activeStreamWidth}x$_activeStreamHeight',
           fps: settings.targetFps.toDouble(),
+          bitrateMbps: 0.0,
           codec: codec ?? 'H.264',
         ),
       );
@@ -160,7 +208,7 @@ class ReceiverProvider with ChangeNotifier {
       }
 
       // Asynchronous reverse DNS lookup to discover phone model / hostname if no alias set
-      if (alias == null && effectiveIp.isNotEmpty && effectiveIp != _localIp) {
+      if (alias == null && isIpAddress && effectiveIp != _localIp) {
         InternetAddress(effectiveIp).reverse().timeout(const Duration(milliseconds: 1500)).then((rev) {
           if (rev.host.isNotEmpty && rev.host != effectiveIp) {
             final clean = rev.host.replaceAll(RegExp(r'\.(lan|local|home|broadband)$', caseSensitive: false), '');
@@ -176,9 +224,12 @@ class ReceiverProvider with ChangeNotifier {
         }).catchError((_) {});
       }
     } else {
+      if (_isDirectSessionActive) return;
       _stopFpsWatchdog();
       _fpsFrameCount = 0;
+      _bitrateBytesAccum = 0;
       _measuredFps = 0.0;
+      _measuredBitrateMbps = 0.0;
       NativeCastBridge.clearActiveStreamingIp();
       _mdnsService.setStreamingState(isStreaming: false);
       _state = _state.copyWith(
@@ -194,8 +245,12 @@ class ReceiverProvider with ChangeNotifier {
   DateTime _lastStatsNotify = DateTime.now();
 
   int _fpsFrameCount = 0;
+  int _bitrateBytesAccum = 0;
   DateTime _lastFpsSampleTime = DateTime.now();
   double _measuredFps = 0.0;
+  double _measuredBitrateMbps = 0.0;
+  int _activeStreamWidth = 1920;
+  int _activeStreamHeight = 1080;
   Timer? _fpsWatchdogTimer;
 
   void _startFpsWatchdog() {
@@ -209,9 +264,10 @@ class ReceiverProvider with ChangeNotifier {
       final stallMs = now.difference(_lastFpsSampleTime).inMilliseconds;
       if (stallMs > 1200) {
         _measuredFps = 0.0;
-        if (_state.stats.fps != 0.0) {
+        _measuredBitrateMbps = 0.0;
+        if (_state.stats.fps != 0.0 || _state.stats.bitrateMbps != 0.0) {
           _state = _state.copyWith(
-            stats: _state.stats.copyWith(fps: 0.0),
+            stats: _state.stats.copyWith(fps: 0.0, bitrateMbps: 0.0),
           );
           notifyListeners();
         }
@@ -229,28 +285,30 @@ class ReceiverProvider with ChangeNotifier {
     int? decodeTimeUs,
     int? renderTimeUs,
   }) {
+    if (_isDirectSessionActive) return;
     final now = DateTime.now();
 
-    // Only count actual rendered video frames (renderTimeUs > 0)
-    final bool isRenderFrame = (renderTimeUs != null && renderTimeUs > 0);
-    if (isRenderFrame) {
-      _fpsFrameCount++;
-      _lastRenderUnits = renderTimeUs;
-    }
-
-    final elapsedFpsMs = now.difference(_lastFpsSampleTime).inMilliseconds;
-    if (elapsedFpsMs >= 600) {
-      _measuredFps = (_fpsFrameCount * 1000.0) / elapsedFpsMs;
-      _fpsFrameCount = 0;
-      _lastFpsSampleTime = now;
-    }
-
+    // cast_plugin.dll sends per-frame encoded packet size in bytes under key "bitrate".
     if (bitrateKbps != null && bitrateKbps > 0) {
-      _state = _state.copyWith(
-        stats: _state.stats.copyWith(
-          bitrateMbps: (bitrateKbps / 1000.0),
-        ),
-      );
+      _bitrateBytesAccum += bitrateKbps.round();
+    }
+
+    // Count rendered video frames
+    if (renderTimeUs != null) {
+      _fpsFrameCount++;
+      if (renderTimeUs > 0) {
+        _lastRenderUnits = renderTimeUs;
+      }
+    }
+
+    final elapsedMs = now.difference(_lastFpsSampleTime).inMilliseconds;
+    if (elapsedMs >= 1000) {
+      _measuredFps = (_fpsFrameCount * 1000.0) / elapsedMs;
+      // bytes * 8 bits / (elapsedMs / 1000 s) / 1e6 = (bytes * 8) / (elapsedMs * 1000)
+      _measuredBitrateMbps = (_bitrateBytesAccum * 8.0) / (elapsedMs * 1000.0);
+      _fpsFrameCount = 0;
+      _bitrateBytesAccum = 0;
+      _lastFpsSampleTime = now;
     }
 
     if (decodeTimeUs != null && decodeTimeUs > 0) {
@@ -258,7 +316,6 @@ class ReceiverProvider with ChangeNotifier {
     }
 
     // render is in 100ns units: 10,000 units = 1ms. E.g. 233,300 -> 23.3ms.
-    // Total end-to-end estimated latency including network transmission & buffer:
     int baseLatency = (_lastRenderUnits / 10000.0).round();
     if (baseLatency <= 0 && _lastDecodeUnits > 0) {
       baseLatency = (_lastDecodeUnits / 10000.0).round();
@@ -266,21 +323,26 @@ class ReceiverProvider with ChangeNotifier {
     if (baseLatency <= 0 || baseLatency > 400) {
       baseLatency = 24;
     }
-    // Add realistic network transmission delay (~10-14ms)
     int latency = baseLatency + 10;
 
     final maxFps = settings.targetFps.toDouble();
     double displayFps = _measuredFps;
-    if (displayFps <= 0.0 && _fpsFrameCount > 0 && elapsedFpsMs > 0) {
-      displayFps = (_fpsFrameCount * 1000.0) / elapsedFpsMs;
+    if (displayFps <= 0.0 && _fpsFrameCount > 0 && elapsedMs > 0) {
+      displayFps = (_fpsFrameCount * 1000.0) / elapsedMs;
     }
     displayFps = displayFps.clamp(0.0, maxFps);
+
+    double displayBitrate = _measuredBitrateMbps;
+    if (displayBitrate <= 0.0 && _bitrateBytesAccum > 0 && elapsedMs > 0) {
+      displayBitrate = (_bitrateBytesAccum * 8.0) / (elapsedMs * 1000.0);
+    }
 
     _state = _state.copyWith(
       stats: _state.stats.copyWith(
         latencyMs: latency,
         fps: double.parse(displayFps.toStringAsFixed(0)),
-        resolution: '${settings.targetWidth}x${settings.targetHeight}',
+        bitrateMbps: double.parse(displayBitrate.toStringAsFixed(1)),
+        resolution: '${_activeStreamWidth}x$_activeStreamHeight',
       ),
     );
 
@@ -306,14 +368,17 @@ class ReceiverProvider with ChangeNotifier {
       fps: settings.targetFps,
     );
 
-    // Update Dart mDNS broadcast name
-    await _mdnsService.stopBroadcast();
-    await _mdnsService.startBroadcast(
-      friendlyName: cleanName,
-      deviceId: _deviceId,
-      castPort: settings.castPort,
-      rtspPort: settings.miracastPort,
-    );
+    // Update Dart mDNS broadcast name (non-Windows only; on Windows, cast_plugin.dll's
+    // embedded mDNSResponder handles _googlecast._tcp natively like PigeonCast)
+    if (!Platform.isWindows) {
+      await _mdnsService.stopBroadcast();
+      await _mdnsService.startBroadcast(
+        friendlyName: cleanName,
+        deviceId: _deviceId,
+        castPort: settings.castPort,
+        rtspPort: settings.miracastPort,
+      );
+    }
 
     // Update SSDP
     await _ssdpService.stop();
@@ -321,6 +386,8 @@ class ReceiverProvider with ChangeNotifier {
       friendlyName: cleanName,
       deviceId: _deviceId,
     );
+
+    _directCastServer?.updateConfig(receiverName: cleanName);
 
     addProtocolLog('Receiver Name Updated', {'name': cleanName});
     notifyListeners();
@@ -346,6 +413,12 @@ class ReceiverProvider with ChangeNotifier {
       width: settings.targetWidth,
       height: settings.targetHeight,
       fps: settings.targetFps,
+    );
+
+    _directCastServer?.updateConfig(
+      preferredWidth: settings.targetWidth,
+      preferredHeight: settings.targetHeight,
+      preferredFps: settings.targetFps,
     );
 
     addProtocolLog('Quality Settings Updated', {
@@ -402,8 +475,11 @@ class ReceiverProvider with ChangeNotifier {
         await _rtspServer!.start();
       }
 
-      // 3. Start mDNS Service Broadcast
-      if (settings.enableGoogleCast) {
+      // 3. Start mDNS Service Broadcast (non-Windows only; on Windows, cast_plugin.dll
+      // registers _googlecast._tcp via its built-in mDNSResponder on the real receiver port.
+      // Running a second Dart responder on UDP 5353 with port 8009 and cache-flush packets
+      // conflicts with native discovery and causes unstable Cast visibility on phones.)
+      if (settings.enableGoogleCast && !Platform.isWindows) {
         await _mdnsService.startBroadcast(
           friendlyName: settings.receiverName,
           deviceId: _deviceId,
@@ -417,6 +493,29 @@ class ReceiverProvider with ChangeNotifier {
         friendlyName: settings.receiverName,
         deviceId: _deviceId,
       );
+
+      // 5. Start Matcast Direct Low-Latency TCP + UDP Discovery Server
+      _directCastServer ??= DirectCastServer(
+        receiverName: settings.receiverName,
+        preferredWidth: settings.targetWidth,
+        preferredHeight: settings.targetHeight,
+        preferredFps: settings.targetFps,
+        onSessionStarted: _onDirectSessionStarted,
+        onSessionEnded: _onDirectSessionEnded,
+        onBitrateUpdated: (mbps) {
+          if (_isDirectSessionActive) {
+            _streamService.updateExternalBitrate(mbps);
+          }
+        },
+        onProtocolEvent: _onProtocolEvent,
+      );
+      _directCastServer!.updateConfig(
+        receiverName: settings.receiverName,
+        preferredWidth: settings.targetWidth,
+        preferredHeight: settings.targetHeight,
+        preferredFps: settings.targetFps,
+      );
+      await _directCastServer!.start();
 
       _state = _state.copyWith(status: ReceiverStatus.ready);
       _addLog('Receiver Ready', {
@@ -437,19 +536,92 @@ class ReceiverProvider with ChangeNotifier {
   }
 
   Future<void> stopReceiver() async {
+    _isDirectSessionActive = false;
+    await _directCastServer?.stop();
     await _mdnsService.stopBroadcast();
     await _ssdpService.stop();
     await _castServer?.stop();
     await _rtspServer?.stop();
     await _streamService.stop();
 
+    _directCastServer = null;
     _castServer = null;
     _rtspServer = null;
 
     _state = _state.copyWith(
       status: ReceiverStatus.stopped,
       clearActiveDevice: true,
+      clearTextureId: true,
     );
+    notifyListeners();
+  }
+
+  void _onDirectSessionStarted(DirectCastSessionInfo session) {
+    _isDirectSessionActive = true;
+    _stopFpsWatchdog();
+    try {
+      windowManager.show();
+      windowManager.restore();
+      windowManager.focus();
+    } catch (_) {}
+
+    final alias = settings.getDeviceAlias(session.clientIp);
+    final friendlyName =
+        (alias != null && alias.isNotEmpty) ? alias : session.deviceName;
+    final activeDev = CastDevice(
+      id: 'direct_${session.clientIp.replaceAll('.', '_')}',
+      name: friendlyName,
+      ipAddress: session.clientIp,
+      port: DirectCastServer.streamPort,
+      protocol: CastProtocol.matcastDirect,
+      connectedAt: DateTime.now(),
+    );
+
+    final updatedHistory = List<CastDevice>.from(_state.history);
+    updatedHistory.removeWhere(
+      (d) => d.id == activeDev.id || d.ipAddress == activeDev.ipAddress,
+    );
+    updatedHistory.insert(0, activeDev);
+
+    _state = _state.copyWith(
+      status: ReceiverStatus.streaming,
+      clearTextureId: true,
+      activeDevice: activeDev,
+      history: updatedHistory,
+      stats: StreamStats(
+        resolution: '${session.width}x${session.height}',
+        fps: session.fps.toDouble(),
+        codec: session.codec,
+        latencyMs: 30,
+        timestamp: DateTime.now(),
+      ),
+    );
+    notifyListeners();
+
+    if (settings.autoFullScreenOnConnect) {
+      setFullScreen(true);
+    }
+
+    _streamService.openDirectTsStream(
+      session.streamUrl,
+      initialWidth: session.width,
+      initialHeight: session.height,
+      initialFps: session.fps.toDouble(),
+      codec: session.codec,
+      hasAudio: session.hasAudio,
+    );
+  }
+
+  void _onDirectSessionEnded(String clientIp) {
+    if (!_isDirectSessionActive) return;
+    _isDirectSessionActive = false;
+    _streamService.stop();
+    _state = _state.copyWith(
+      status: ReceiverStatus.ready,
+      clearActiveDevice: true,
+      clearTextureId: true,
+    );
+    _addLog('Matcast Direct Disconnected', {'ip': clientIp});
     notifyListeners();
   }
 
@@ -545,6 +717,19 @@ class ReceiverProvider with ChangeNotifier {
   }
 
   Future<void> disconnectActiveDevice() async {
+    if (_isDirectSessionActive) {
+      _isDirectSessionActive = false;
+      _directCastServer?.disconnectActiveClient(notify: false);
+      await _streamService.stop();
+      _state = _state.copyWith(
+        clearActiveDevice: true,
+        clearTextureId: true,
+        status: ReceiverStatus.ready,
+      );
+      _addLog('Matcast Direct Disconnected', {'reason': 'user'});
+      notifyListeners();
+      return;
+    }
     if (_state.activeDevice != null) {
       await _streamService.stop();
       NativeCastBridge.clearActiveStreamingIp();
@@ -589,6 +774,21 @@ class ReceiverProvider with ChangeNotifier {
 
   Future<void> toggleGoogleCast(bool enabled) async {
     settings.setEnableGoogleCast(enabled);
+    if (Platform.isWindows) {
+      if (enabled) {
+        await NativeCastBridge.setNativeEngineName(
+          settings.receiverName,
+          width: settings.targetWidth,
+          height: settings.targetHeight,
+          fps: settings.targetFps,
+        );
+        addProtocolLog('Google Cast Enabled', {'status': 'Native mDNS broadcasting active'});
+      } else {
+        addProtocolLog('Google Cast Disabled', {'status': 'Managed by native receiver engine'});
+      }
+      notifyListeners();
+      return;
+    }
     if (!enabled) {
       await _mdnsService.stopBroadcast(sendGoodbye: true);
       addProtocolLog('Google Cast Disabled', {'status': 'mDNS stopped & Goodbye announced'});
@@ -650,6 +850,8 @@ class ReceiverProvider with ChangeNotifier {
   @override
   void dispose() {
     _stopFpsWatchdog();
+    _isDirectSessionActive = false;
+    _directCastServer?.stop();
     _nativeBridge.dispose();
     _streamService.dispose();
     _mdnsService.stopBroadcast();

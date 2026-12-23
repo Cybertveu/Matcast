@@ -29,17 +29,7 @@ class MdnsService {
     debugPrint('[mDNS] setStreamingState: isStreaming=$isStreaming, activeIp=$activeIp');
   }
 
-  MdnsService() {
-    _cleanupLegacyZombieProcesses();
-  }
-
-  static void _cleanupLegacyZombieProcesses() {
-    try {
-      if (Platform.isWindows) {
-        Process.runSync('taskkill', ['/F', '/IM', 'dns-sd.exe']);
-      }
-    } catch (_) {}
-  }
+  MdnsService();
 
   Future<bool> startBroadcast({
     required String friendlyName,
@@ -189,6 +179,10 @@ class MdnsService {
     int port,
   ) {
     if (_localIps.contains(datagram.address.address)) {
+      return;
+    }
+    // Only respond to actual DNS queries (QR bit == 0), never to other mDNS responses.
+    if (datagram.data.length < 12 || (datagram.data[2] & 0x80) != 0) {
       return;
     }
     try {

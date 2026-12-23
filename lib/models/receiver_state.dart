@@ -49,6 +49,7 @@ class ReceiverState {
     bool? showHud,
     int? rotationAngle,
     int? textureId,
+    bool clearTextureId = false,
   }) {
     return ReceiverState(
       status: status ?? this.status,
@@ -61,7 +62,7 @@ class ReceiverState {
       isFullScreen: isFullScreen ?? this.isFullScreen,
       showHud: showHud ?? this.showHud,
       rotationAngle: rotationAngle ?? this.rotationAngle,
-      textureId: textureId ?? this.textureId,
+      textureId: clearTextureId ? null : (textureId ?? this.textureId),
     );
   }
 }
